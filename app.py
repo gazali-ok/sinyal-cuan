@@ -1,5 +1,9 @@
+# ==========================================
+# BAGIAN 1 dari 8: KONFIGURASI & KONEKSI API
+# ==========================================
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from operator import itemgetter
+import math
 import re
 import threading
 import time
@@ -10,7 +14,7 @@ import streamlit as st
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-st.set_page_config(page_title="Preferensi Sinyal Kehidupan", layout="wide")
+st.set_page_config(page_title="Preferensi Sinyal 5 Pilar Pro", layout="wide")
 
 DAFTAR_KOIN = (
     ("BTC", "Bitcoin"),
@@ -34,6 +38,26 @@ ALIAS_BERITA_KOIN = {
     "SATS": ("sats", "ordinals", "brc-20"),
 }
 
+DEFILLAMA_CHAIN = {
+    "BTC": "Bitcoin",
+    "ETH": "Ethereum",
+    "SOL": "Solana",
+    "BNB": "BSC",
+    "XRP": "Ripple",
+    "ICP": "ICP",
+}
+
+COINGECKO_ID = {
+    "BTC": "bitcoin",
+    "ETH": "ethereum",
+    "SOL": "solana",
+    "BNB": "binancecoin",
+    "XRP": "ripple",
+    "ICP": "internet-computer",
+    "NOT": "notcoin",
+    "SATS": "1000sats-ordinals",
+}
+
 PROTO = "https://"
 OKX_HOSTS = ("www." + "okx.com", "www." + "okx.me")
 
@@ -46,7 +70,7 @@ HEADERS_JSON = {
 def get_session():
     s = requests.Session()
     s.headers.update(HEADERS_JSON)
-    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=24, max_retries=0)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
@@ -61,7 +85,7 @@ def fetch_okx(endpoint, params):
     for _ in range(3):
         with _OKX_LOCK:
             sekarang = time.time()
-            tunggu = 0.12 - (sekarang - _LAST_OKX_CALL)
+            tunggu = 0.11 - (sekarang - _LAST_OKX_CALL)
             if tunggu > 0:
                 time.sleep(tunggu)
             _LAST_OKX_CALL = time.time()
@@ -89,6 +113,9 @@ def fetch_okx(endpoint, params):
 
 
 
+# ==========================================
+# BAGIAN 2 dari 8: HARGA, KURS, & PILAR LIKUIDITAS (25%)
+# ==========================================
 @st.cache_data(ttl=25, show_spinner=False)
 def _raw_all_prices():
     res, _ = fetch_okx("/api/v5/market/tickers", {"instType": "SWAP"})
@@ -151,6 +178,37 @@ def get_okx_whale_volume(coin, period):
         return ratio_vol, buy_pct, sell_pct, None
     return None, None, None, f"Gagal ambil volume: {res}"
 
+def get_okx_open_interest(coin, period):
+    res, err = fetch_okx("/api/v5/rubik/stat/contracts/open-interest-volume", {"ccy": coin, "period": period})
+    if err or not res:
+        return None, 0.0, err
+    data_list = res.get("data", [])
+    if res.get("code") == "0" and len(data_list) >= 2:
+        idx_now = 1 if (period in ("1H", "1D") and len(data_list) > 2) else 0
+        idx_prev = idx_now + 1
+        oi_now = float(data_list[idx_now][1])
+        oi_prev = float(data_list[idx_prev][1])
+        oi_chg_pct = ((oi_now - oi_prev) / oi_prev * 100) if oi_prev > 0 else 0.0
+        return oi_now, oi_chg_pct, None
+    return None, 0.0, "Data OI tidak cukup"
+
+def get_okx_orderbook_imbalance(coin):
+    inst_id = f"{coin}-USDT-SWAP"
+    res, err = fetch_okx("/api/v5/market/books", {"instId": inst_id, "sz": "20"})
+    if err or not res or res.get("code") != "0":
+        return 0.0
+    data = res.get("data", [])
+    if not data:
+        return 0.0
+    bids = data[0].get("bids", [])
+    asks = data[0].get("asks", [])
+    vol_bid = sum(float(b[1]) for b in bids)
+    vol_ask = sum(float(a[1]) for a in asks)
+    total = vol_bid + vol_ask
+    if total == 0:
+        return 0.0
+    return (vol_bid - vol_ask) / total
+
 def get_okx_funding_rate(coin):
     inst_id = f"{coin}-USDT-SWAP"
     res, err = fetch_okx("/api/v5/public/funding-rate", {"instId": inst_id})
@@ -162,18 +220,153 @@ def get_okx_funding_rate(coin):
         return rate, None
     return None, f"Gagal ambil funding rate: {res}"
 
-def _hitung_ema(data, periode):
-    if len(data) < periode:
-        return sum(data) / len(data)
+
+
+
+
+# ==========================================
+# BAGIAN 3 dari 8: ON-CHAIN (20%), TEKNIKAL + ATR (8%) & BACKTEST
+# ==========================================
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_onchain_dan_tokenomics():
+    tvl_map = {}
+    try:
+        r = SESSION.get(PROTO + "api." + "llama.fi" + "/v2/chains", timeout=6, verify=False)
+        if r.status_code == 200:
+            for c in r.json():
+                name = c.get("name", "")
+                tvl = float(c.get("tvl", 0))
+                tvl_map[name] = tvl
+    except Exception:
+        pass
+
+    cg_map = {}
+    try:
+        ids_str = ",".join(COINGECKO_ID.values())
+        url_cg = (
+            PROTO + "api." + "coingecko.com" + "/api/v3/coins/markets"
+            f"?vs_currency=usd&ids={ids_str}&order=market_cap_desc&sparkline=false&price_change_percentage=24h,7d"
+        )
+        r = SESSION.get(url_cg, timeout=6, verify=False)
+        if r.status_code == 200:
+            for item in r.json():
+                cg_id = item.get("id")
+                mcap = float(item.get("market_cap") or 0)
+                fdv = float(item.get("fully_diluted_valuation") or mcap or 1)
+                vol_24h = float(item.get("total_volume") or 0)
+                chg_7d = float(item.get("price_change_percentage_7d_in_currency") or 0)
+                rasio_suplai = (mcap / fdv) if fdv > 0 else 1.0
+                turnover = (vol_24h / mcap) if mcap > 0 else 0.0
+                cg_map[cg_id] = {
+                    "mcap": mcap,
+                    "fdv": fdv,
+                    "rasio_suplai": min(1.0, rasio_suplai),
+                    "turnover": turnover,
+                    "chg_7d": chg_7d,
+                }
+    except Exception:
+        pass
+
+    hasil_koin = {}
+    for kode, _ in DAFTAR_KOIN:
+        chain_name = DEFILLAMA_CHAIN.get(kode)
+        tvl_val = tvl_map.get(chain_name, 0.0) if chain_name else 0.0
+        cg_info = cg_map.get(COINGECKO_ID.get(kode), {})
+
+        rasio_suplai = cg_info.get("rasio_suplai", 0.75)
+        turnover = cg_info.get("turnover", 0.05)
+        chg_7d = cg_info.get("chg_7d", 0.0)
+
+        s_suplai = (rasio_suplai - 0.5) * 1.2
+        s_turnover = min(0.5, max(-0.3, (turnover - 0.04) * 4.0))
+        s_tvl = 0.25 if tvl_val > 1_000_000_000 else (0.10 if tvl_val > 100_000_000 else 0.0)
+
+        skor_onchain = max(-1.0, min(1.0, s_suplai + s_turnover + s_tvl))
+
+        hasil_koin[kode] = {
+            "tvl": tvl_val,
+            "rasio_suplai_pct": rasio_suplai * 100,
+            "turnover_pct": turnover * 100,
+            "chg_7d": chg_7d,
+            "skor_onchain": skor_onchain,
+        }
+    return hasil_koin
+
+def _hitung_series_ema(data, periode):
+    if not data:
+        return []
     k = 2 / (periode + 1)
-    ema = sum(data[:periode]) / periode
-    for harga in data[periode:]:
-        ema = (harga * k) + (ema * (1 - k))
-    return ema
+    ema_list = [data[0]]
+    for harga in data[1:]:
+        ema_list.append((harga * k) + (ema_list[-1] * (1 - k)))
+    return ema_list
+
+def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist_s, atr_val):
+    """Simulasi uji historis pada 100 candle terakhir menggunakan aturan EMA + MACD + ATR."""
+    if len(closes) < 60 or atr_val <= 0:
+        return {"total_trades": 0, "win_rate": 0.0, "net_pnl_pct": 0.0, "wins": 0, "losses": 0}
+
+    wins = 0
+    losses = 0
+    net_pnl = 0.0
+    posisi = None
+    entry_p = 0.0
+    sl_p = 0.0
+    tp_p = 0.0
+
+    for i in range(50, len(closes) - 1):
+        c = closes[i]
+        h_next = highs[i + 1]
+        l_next = lows[i + 1]
+
+        if posisi is not None:
+            if posisi == "LONG":
+                if l_next <= sl_p:
+                    losses += 1
+                    net_pnl += ((sl_p - entry_p) / entry_p) * 100
+                    posisi = None
+                elif h_next >= tp_p:
+                    wins += 1
+                    net_pnl += ((tp_p - entry_p) / entry_p) * 100
+                    posisi = None
+            elif posisi == "SHORT":
+                if h_next >= sl_p:
+                    losses += 1
+                    net_pnl += ((entry_p - sl_p) / entry_p) * 100
+                    posisi = None
+                elif l_next <= tp_p:
+                    wins += 1
+                    net_pnl += ((entry_p - tp_p) / entry_p) * 100
+                    posisi = None
+            continue
+
+        uptrend = c > ema20_s[i] and ema20_s[i] > ema50_s[i] and macd_hist_s[i] > 0
+        downtrend = c < ema20_s[i] and ema20_s[i] < ema50_s[i] and macd_hist_s[i] < 0
+
+        if uptrend:
+            posisi = "LONG"
+            entry_p = c
+            sl_p = entry_p - (1.5 * atr_val)
+            tp_p = entry_p + (2.2 * atr_val)
+        elif downtrend:
+            posisi = "SHORT"
+            entry_p = c
+            sl_p = entry_p + (1.5 * atr_val)
+            tp_p = entry_p - (2.2 * atr_val)
+
+    total = wins + losses
+    win_rate = (wins / total * 100) if total > 0 else 0.0
+    return {
+        "total_trades": total,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": win_rate,
+        "net_pnl_pct": net_pnl,
+    }
 
 def get_okx_teknikal(coin, period, length=14):
     inst_id = f"{coin}-USDT-SWAP"
-    res, err = fetch_okx("/api/v5/market/candles", {"instId": inst_id, "bar": period, "limit": 100})
+    res, err = fetch_okx("/api/v5/market/candles", {"instId": inst_id, "bar": period, "limit": 120})
     if err or not res:
         return None, err
     raw_data = res.get("data", [])
@@ -185,9 +378,13 @@ def get_okx_teknikal(coin, period, length=14):
     else:
         candles = list(reversed(raw_data))
 
+    highs = [float(c[2]) for c in candles]
+    lows = [float(c[3]) for c in candles]
     closes = [float(c[4]) for c in candles]
+    volumes = [float(c[5]) for c in candles]
     current_price = float(raw_data[0][4])
 
+    # 1. RSI (14)
     gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
     losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
 
@@ -204,8 +401,48 @@ def get_okx_teknikal(coin, period, length=14):
     rsi = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
     rsi_naik = rsi > prev_rsi
 
-    ema20 = _hitung_ema(closes, 20)
-    ema50 = _hitung_ema(closes, 50)
+    # 2. EMA 20 & EMA 50
+    ema20_series = _hitung_series_ema(closes, 20)
+    ema50_series = _hitung_series_ema(closes, 50)
+    ema20 = ema20_series[-1]
+    ema50 = ema50_series[-1]
+
+    # 3. MACD (12, 26, 9)
+    ema12_series = _hitung_series_ema(closes, 12)
+    ema26_series = _hitung_series_ema(closes, 26)
+    macd_line = [e12 - e26 for e12, e26 in zip(ema12_series, ema26_series)]
+    signal_line = _hitung_series_ema(macd_line, 9)
+    macd_hist_series = [m - s for m, s in zip(macd_line, signal_line)]
+    macd_hist = macd_hist_series[-1]
+
+    # 4. Bollinger Bands (20, 2)
+    bb_window = closes[-20:]
+    bb_mid = sum(bb_window) / 20
+    variance = sum((x - bb_mid) ** 2 for x in bb_window) / 20
+    std_dev = math.sqrt(variance)
+    bb_upper = bb_mid + (2 * std_dev)
+    bb_lower = bb_mid - (2 * std_dev)
+    bb_pos = (closes[-1] - bb_lower) / (bb_upper - bb_lower) if (bb_upper - bb_lower) > 0 else 0.5
+
+    # 5. Konfirmasi Volume
+    vol_avg = sum(volumes[-20:]) / 20 if len(volumes) >= 20 else (sum(volumes) / len(volumes))
+    vol_spike = (volumes[-1] / vol_avg) if vol_avg > 0 else 1.0
+
+    # 6. ATR (14) untuk Manajemen Risiko Stop-Loss & Take-Profit
+    tr_list = []
+    for i in range(1, len(closes)):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        tr_list.append(tr)
+    atr14 = sum(tr_list[-14:]) / 14 if len(tr_list) >= 14 else (sum(tr_list) / len(tr_list))
+
+    # 7. Simulasi Backtesting Historis
+    hasil_backtest = _jalankan_backtest_historis(
+        closes, highs, lows, ema20_series, ema50_series, macd_hist_series, atr14
+    )
 
     return {
         "price": current_price,
@@ -214,22 +451,31 @@ def get_okx_teknikal(coin, period, length=14):
         "rsi_naik": rsi_naik,
         "ema20": ema20,
         "ema50": ema50,
+        "macd_hist": macd_hist,
+        "bb_upper": bb_upper,
+        "bb_lower": bb_lower,
+        "bb_pos": bb_pos,
+        "vol_spike": vol_spike,
+        "atr14": atr14,
+        "backtest": hasil_backtest,
     }, None
 
 
 
 
 
-
+# ==========================================
+# BAGIAN 4 dari 8: MAKROEKONOMI (35%) & SENTIMEN BERITA (12%)
+# ==========================================
 KATA_BULLISH = (
     "surge", "soar", "rally", "bull", "bullish", "inflow", "inflows", "adopt", "adoption",
     "approve", "approved", "ath", "gain", "gains", "accumulate", "accumulation", "rate cut",
-    "rise", "rises", "jump", "jumps", "rebound", "recovery", "etf", "boost", "breakout"
+    "rise", "rises", "jump", "jumps", "rebound", "recovery", "etf", "boost", "breakout", "dovish"
 )
 KATA_BEARISH = (
     "crash", "plunge", "drop", "drops", "bear", "bearish", "outflow", "outflows", "hack", "hacked",
     "exploit", "lawsuit", "ban", "banned", "dump", "liquidation", "liquidations", "inflation",
-    "hawkish", "fall", "falls", "slump", "sell-off", "selloff", "decline", "warning", "sec sues"
+    "hawkish", "fall", "falls", "slump", "sell-off", "selloff", "decline", "warning", "sec sues", "rate hike"
 )
 
 RE_BULLISH = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in KATA_BULLISH) + r")\b", re.IGNORECASE)
@@ -238,12 +484,32 @@ RE_BEARISH = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in KATA_BEARISH) 
 def _skor_teks_berita(teks):
     return len(RE_BULLISH.findall(teks)) - len(RE_BEARISH.findall(teks))
 
+def _fetch_yahoo_chart(symbols):
+    for sym in symbols:
+        for host in ("query1.finance." + "yahoo.com", "query2.finance." + "yahoo.com"):
+            try:
+                url = f"{PROTO}{host}/v8/finance/chart/{sym}?interval=1d&range=1mo"
+                r = SESSION.get(url, timeout=6, verify=False)
+                if r.status_code == 200:
+                    result_list = r.json().get("chart", {}).get("result", [])
+                    if result_list:
+                        quote_list = result_list[0].get("indicators", {}).get("quote", [])
+                        if quote_list:
+                            closes = [float(c) for c in quote_list[0].get("close", []) if c is not None]
+                            if len(closes) >= 2:
+                                val = closes[-1]
+                                chg = ((val - closes[-2]) / closes[-2]) * 100
+                                return val, chg
+            except Exception:
+                continue
+    return None, 0.0
+
 @st.cache_data(ttl=300, show_spinner=False)
-def get_sentimen_global():
+def get_makro_dan_sentimen():
     def _ambil_fng():
         for path_fng in ("/fng/?limit=1", "/fng/"):
             try:
-                r = SESSION.get(PROTO + "api." + "alternative.me" + path_fng, timeout=4, verify=False)
+                r = SESSION.get(PROTO + "api." + "alternative.me" + path_fng, timeout=6, verify=False)
                 if r.status_code == 200:
                     data_list = r.json().get("data", [])
                     if data_list:
@@ -252,7 +518,7 @@ def get_sentimen_global():
             except Exception:
                 continue
         try:
-            r = SESSION.get(PROTO + "alternative." + "me/crypto/fear-and-greed-index/", timeout=4, verify=False)
+            r = SESSION.get(PROTO + "alternative." + "me/crypto/fear-and-greed-index/", timeout=6, verify=False)
             if r.status_code == 200:
                 match = re.search(r'fng-circle">\s*(\d+)\s*<', r.text)
                 if match:
@@ -270,19 +536,19 @@ def get_sentimen_global():
 
     def _ambil_rss():
         sumber_rss = (
-            ("Cointelegraph", "cointelegraph." + "com", "/rss"),
-            ("CoinDesk", "www." + "coindesk.com", "/arc/outboundfeeds/rss/"),
-            ("Decrypt", "decrypt." + "co", "/feed"),
+            ("Cointelegraph", PROTO + "cointelegraph." + "com/rss"),
+            ("CoinDesk", PROTO + "www." + "coindesk.com" + "/arc/outboundfeeds/rss/"),
+            ("Decrypt", PROTO + "decrypt." + "co/feed"),
         )
         skor_mentah = 0
         judul_list = []
         sumber_aktif = ""
-        for nama_rss, host_rss, path_rss in sumber_rss:
+        for nama_rss, url_rss in sumber_rss:
             try:
-                r = SESSION.get(PROTO + host_rss + path_rss, timeout=4, verify=False)
+                r = SESSION.get(url_rss, timeout=6, verify=False)
                 if r.status_code == 200 and len(r.content) > 200:
                     root = ET.fromstring(r.content)
-                    items = root.findall(".//item")[:20]
+                    items = root.findall(".//item")[:25]
                     if items:
                         sumber_aktif = nama_rss
                         for item in items:
@@ -296,50 +562,35 @@ def get_sentimen_global():
                 continue
         return skor_mentah, judul_list, sumber_aktif
 
-    def _ambil_dxy():
-        sumber_dxy = (
-            ("query1.finance." + "yahoo.com", "/v8/finance/chart/DX-Y.NYB?interval=1d&range=5d"),
-            ("query2.finance." + "yahoo.com", "/v8/finance/chart/DX-Y.NYB?interval=1d&range=5d"),
-            ("query1.finance." + "yahoo.com", "/v8/finance/chart/UUP?interval=1d&range=5d"),
-        )
-        for host_dxy, path_dxy in sumber_dxy:
-            try:
-                r = SESSION.get(PROTO + host_dxy + path_dxy, timeout=4, verify=False)
-                if r.status_code == 200:
-                    result_list = r.json().get("chart", {}).get("result", [])
-                    if result_list:
-                        quote_list = result_list[0].get("indicators", {}).get("quote", [])
-                        if quote_list:
-                            closes = [float(c) for c in quote_list[0].get("close", []) if c is not None]
-                            if len(closes) >= 2:
-                                val = closes[-1]
-                                chg = ((val - closes[-2]) / closes[-2]) * 100
-                                return val, chg
-            except Exception:
-                continue
-        return None, 0.0
+    def _ambil_makro_global():
+        dxy_val, dxy_chg = _fetch_yahoo_chart(("DX-Y.NYB", "UUP"))
+        us10y_val, us10y_chg = _fetch_yahoo_chart(("%5ETNX", "IEF"))
+        spx_val, spx_chg = _fetch_yahoo_chart(("%5EGSPC", "SPY"))
+        return (dxy_val, dxy_chg), (us10y_val, us10y_chg), (spx_val, spx_chg)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_fng = pool.submit(_ambil_fng)
         f_rss = pool.submit(_ambil_rss)
-        f_dxy = pool.submit(_ambil_dxy)
+        f_makro = pool.submit(_ambil_makro_global)
         fng_val, fng_class = f_fng.result()
         skor_berita_mentah, judul_berita, sumber_berita_aktif = f_rss.result()
-        dxy_val, dxy_chg = f_dxy.result()
+        (dxy_val, dxy_chg), (us10y_val, us10y_chg), (spx_val, spx_chg) = f_makro.result()
 
     label_berita = "Bullish" if skor_berita_mentah >= 2 else ("Bearish" if skor_berita_mentah <= -2 else "Netral")
-    label_dxy = "Bullish Kripto" if dxy_chg <= -0.25 else ("Bearish Kripto" if dxy_chg >= 0.25 else "Netral")
+    label_dxy = "Bullish Kripto" if dxy_chg <= -0.20 else ("Bearish Kripto" if dxy_chg >= 0.20 else "Netral")
 
-    s_fng = 0.0
-    if fng_val is not None:
-        s_fng = max(-0.85, min(0.85, (50.0 - fng_val) / 60.0))
+    s_dxy = max(-1.0, min(1.0, -dxy_chg * 1.5)) if dxy_val is not None else 0.0
+    s_yield = max(-1.0, min(1.0, -us10y_chg * 0.4)) if us10y_val is not None else 0.0
+    s_spx = max(-1.0, min(1.0, spx_chg * 0.8)) if spx_val is not None else 0.0
+    skor_pilar_makro = (s_dxy * 0.45) + (s_yield * 0.25) + (s_spx * 0.30)
 
+    s_fng = max(-0.85, min(0.85, (50.0 - fng_val) / 60.0)) if fng_val is not None else 0.0
     s_news = max(-1.0, min(1.0, skor_berita_mentah / 5.0))
-    s_dxy = max(-0.8, min(0.8, -dxy_chg * 1.2))
-    skor_global_gabungan = (s_fng * 0.40) + (s_news * 0.30) + (s_dxy * 0.30)
+    skor_pilar_sentimen = (s_fng * 0.50) + (s_news * 0.50)
 
     return {
-        "skor_global": skor_global_gabungan,
+        "skor_makro": skor_pilar_makro,
+        "skor_sentimen": skor_pilar_sentimen,
         "fng_val": fng_val,
         "fng_class": fng_class,
         "skor_berita": skor_berita_mentah,
@@ -349,6 +600,10 @@ def get_sentimen_global():
         "dxy_val": dxy_val,
         "dxy_chg": dxy_chg,
         "label_dxy": label_dxy,
+        "us10y_val": us10y_val,
+        "us10y_chg": us10y_chg,
+        "spx_val": spx_val,
+        "spx_chg": spx_chg,
     }
 
 def analisis_berita_spesifik_koin(kode, daftar_judul):
@@ -362,6 +617,9 @@ def analisis_berita_spesifik_koin(kode, daftar_judul):
 
 
 
+# ==========================================
+# BAGIAN 5 dari 8: INTERPRETASI, ATR RISK & PEMBOBOTAN 5 PILAR
+# ==========================================
 def format_harga_koin(coin, harga, kurs_idr):
     def fmt_usd(val):
         if val < 0.0001:
@@ -384,233 +642,259 @@ def format_harga_koin(coin, harga, kurs_idr):
         return f"Rp. {harga_idr:,.3f}"
     return f"Rp. {harga_idr:,.2f}"
 
-def cek_long_short(rasio):
-    if rasio >= 2.20:
-        return "⚠️ Ritel Terlalu Ramai Long (Waspada Long Squeeze) — Posisi beli ritel terlalu padat, rawan dibanting turun.", "error"
-    elif 1.35 <= rasio < 2.20:
-        return "🟡 Condong Long (Hati-hati Crowded) — Mayoritas akun pasang posisi naik, perhatikan konfirmasi volume.", "info"
-    elif 0.85 <= rasio < 1.35:
-        return "⚖️ Posisi Akun Seimbang — Pembeli dan penjual relatif berimbang.", "info"
-    elif 0.55 <= rasio < 0.85:
-        return "🟢 Mayoritas Akun Short (Potensi Bahan Bakar Naik) — Banyak posisi jual terbuka yang bisa terlikuidasi jika harga memantul.", "success"
-    return "💎 Ritel Panik Short Ekstrem (Waspada Short Squeeze) — Sangat rawan ditarik naik mendadak.", "success"
+def hitung_manajemen_risiko_atr(harga, atr, sinyal_singkat):
+    """Menghitung level Stop-Loss dan Take-Profit otomatis berdasarkan volatilitas ATR(14)."""
+    if atr <= 0 or harga <= 0:
+        return None
+    arah = "SHORT" if sinyal_singkat == "Jual" else "LONG"
+    if arah == "LONG":
+        sl = harga - (1.5 * atr)
+        tp1 = harga + (2.0 * atr)
+        tp2 = harga + (3.5 * atr)
+    else:
+        sl = harga + (1.5 * atr)
+        tp1 = harga - (2.0 * atr)
+        tp2 = harga - (3.5 * atr)
 
-def cek_ritel_vs_whale(akun, volume):
+    risiko_pct = abs((harga - sl) / harga) * 100
+    reward1_pct = abs((tp1 - harga) / harga) * 100
+    reward2_pct = abs((tp2 - harga) / harga) * 100
+    return {
+        "arah": arah,
+        "entry": harga,
+        "sl": max(0.0, sl),
+        "tp1": max(0.0, tp1),
+        "tp2": max(0.0, tp2),
+        "risiko_pct": risiko_pct,
+        "reward1_pct": reward1_pct,
+        "reward2_pct": reward2_pct,
+    }
+
+def cek_likuiditas_derivatif(akun, volume, oi_chg, ob_imb, funding):
+    catatan = []
     if akun > 1.8 and volume < 0.92:
-        return "🚨 DISTRIBUSI / JEBAKAN NAIK (Ritel Long, Taker Jual Dominan)", "Akun ritel ramai-ramai beli, tetapi volume eksekusi market justru didominasi tekanan jual. Waspada koreksi turun (Short).", "error"
+        catatan.append("🚨 Jebakan Long Ritel (Ritel ramai beli, Taker jual dominan).")
+        level = "error"
     elif akun < 0.72 and volume > 1.12:
-        return "💎 AKUMULASI / JEBAKAN TURUN (Ritel Short, Taker Beli Dominan)", "Akun ritel panik jual, tetapi volume eksekusi market agresif menyerap beli. Peluang pantulan naik (Long).", "success"
-    elif 0.85 <= akun <= 1.8 and volume > 1.15:
-        return "🚀 MOMENTUM NAIK SEHAT (Volume Beli Agresif Mendukung)", "Tekanan beli agresif di market lebih besar dari tekanan jual tanpa kepadatan ritel ekstrem. Fokus cari peluang Beli (Long).", "success"
-    elif 0.72 <= akun <= 1.35 and volume < 0.85:
-        return "🐻 TEKANAN JUAL KUAT (Volume Jual Agresif Dominan)", "Eksekusi jual agresif menekan pasar secara konsisten. Fokus cari peluang Jual (Short).", "warning"
-    return "⚖️ ARUS DANA NETRAL", "Perbandingan posisi akun dan agresivitas volume belum menunjukkan anomali besar. Tunggu konfirmasi lebih kuat.", "info"
+        catatan.append("💎 Akumulasi Smart Money (Ritel panik short, Taker beli menyerap).")
+        level = "success"
+    elif volume > 1.15:
+        catatan.append("🚀 Volume beli agresif mendominasi pasar.")
+        level = "success"
+    elif volume < 0.85:
+        catatan.append("🐻 Tekanan jual agresif mendominasi pasar.")
+        level = "warning"
+    else:
+        catatan.append("⚖️ Arus taker beli dan jual relatif seimbang.")
+        level = "info"
 
-def cek_tren_dan_rsi(teknikal):
+    if oi_chg > 1.5:
+        catatan.append(f"📈 Open Interest naik (+{oi_chg:.2f}%): Modal baru masuk memperkuat pergerakan.")
+    elif oi_chg < -1.5:
+        catatan.append(f"📉 Open Interest turun ({oi_chg:.2f}%): Terjadi penutupan posisi / likuidasi.")
+
+    if ob_imb > 0.15:
+        catatan.append("🧱 Tembok Beli (Bid Wall) lebih tebal di Order Book.")
+    elif ob_imb < -0.15:
+        catatan.append("🧱 Tembok Jual (Ask Wall) lebih tebal menahan kenaikan.")
+
+    if funding is not None:
+        if funding > 0.03:
+            catatan.append(f"⚠️ Funding mahal ({funding:+.4f}%): Rawan Long Squeeze.")
+        elif funding < -0.01:
+            catatan.append(f"💎 Funding negatif ({funding:+.4f}%): Potensi Short Squeeze.")
+
+    return " ".join(catatan), level
+
+def cek_tren_dan_teknikal_lengkap(teknikal):
     price = teknikal["close_ref"]
     rsi = teknikal["rsi"]
-    rsi_naik = teknikal["rsi_naik"]
     ema20 = teknikal["ema20"]
     ema50 = teknikal["ema50"]
+    macd_hist = teknikal["macd_hist"]
+    bb_pos = teknikal["bb_pos"]
+    vol_spike = teknikal["vol_spike"]
 
     uptrend = price > ema20 and ema20 > ema50
     downtrend = price < ema20 and ema20 < ema50
-    label_tren = "Uptrend (Harga > EMA20 > EMA50)" if uptrend else ("Downtrend (Harga < EMA20 < EMA50)" if downtrend else "Sideways / Transisi EMA")
+    label_tren = "Uptrend (EMA20 > EMA50)" if uptrend else ("Downtrend (EMA20 < EMA50)" if downtrend else "Konsolidasi EMA")
+    label_macd = "MACD Bullish" if macd_hist > 0 else "MACD Bearish"
+    label_bb = "Dekat Pita Atas BB" if bb_pos > 0.85 else ("Dekat Pita Bawah BB" if bb_pos < 0.15 else "Area Tengah BB")
+    label_vol = f"Lonjakan Vol {vol_spike:.1f}x" if vol_spike >= 1.3 else "Vol Normal"
 
-    if rsi >= 70:
-        if uptrend:
-            return f"🔥 Overbought di Tengah Uptrend ({label_tren}) — Momentum masih kuat, tapi jangan kejar beli di pucuk; tunggu koreksi sehat.", "warning"
-        return f"🚨 Overbought di Area Lemah ({label_tren}) — Rawan koreksi turun tajam.", "error"
-    elif rsi <= 30:
-        if not downtrend or rsi_naik:
-            return f"❄️ Oversold Mulai Memantul ({label_tren}) — Harga jenuh jual dan RSI mulai berbalik naik, potensi pantulan terbuka.", "success"
-        return f"⚠️ Oversold di Downtrend Kuat ({label_tren}) — Jangan buru-buru menangkap pisau jatuh sebelum RSI berbalik naik.", "warning"
-    elif uptrend and 50 <= rsi < 70:
-        return f"🟢 Tren & Momentum Bullish ({label_tren}) — Struktur harga dan tenaga kenaikan masih sehat.", "success"
-    elif downtrend and 30 < rsi <= 50:
-        return f"🔴 Tren & Momentum Bearish ({label_tren}) — Struktur harga dan tekanan turun masih mendominasi.", "warning"
-    return f"⚖️ Momentum Netral ({label_tren}) — Pasar sedang konsolidasi.", "info"
+    ringkasan = f"**{label_tren}** • {label_macd} • {label_bb} • {label_vol}."
+    if uptrend and macd_hist > 0 and rsi < 70:
+        return f"🟢 Struktur Teknikal Sehat: {ringkasan}", "success"
+    elif downtrend and macd_hist < 0 and rsi > 30:
+        return f"🔴 Struktur Teknikal Lemah: {ringkasan}", "warning"
+    elif rsi >= 72 or bb_pos > 0.95:
+        return f"⚠️ Area Jenuh Beli (Overbought): {ringkasan} Rawan koreksi jangka pendek.", "warning"
+    elif rsi <= 28 or bb_pos < 0.05:
+        return f"💎 Area Jenuh Jual (Oversold): {ringkasan} Berpotensi memantul.", "success"
+    return f"⚖️ Sinyal Teknikal Campuran: {ringkasan}", "info"
 
-def cek_funding_rate(rate):
-    if rate is None:
-        return "⚪ Data Funding Rate tidak tersedia saat ini.", "info"
-    if rate > 0.03:
-        return f"🔴 Biaya Long Terlalu Mahal ({rate:+.4f}%) — Leverage Long terlalu menumpuk, rawan Long Squeeze.", "warning"
-    elif rate < -0.01:
-        return f"🟢 Funding Negatif ({rate:+.4f}%) — Posisi Short membayar Long, berpotensi memicu pantulan Short Squeeze.", "success"
-    return f"⚖️ Biaya Pendanaan Normal ({rate:+.4f}%) — Leverage pasar futures masih dalam batas wajar.", "info"
+def buat_kesimpulan_5_pilar(
+    rasio_akun,
+    rasio_volume,
+    oi_chg,
+    ob_imb,
+    teknikal,
+    funding_rate,
+    data_global,
+    data_onchain,
+    period="1D",
+    skor_berita_koin=0,
+):
+    skor_makro = data_global["skor_makro"]
 
-def cek_fear_greed(val, kelas):
-    if val is None:
-        return "⚪ Data indeks ketakutan & keserakahan sedang tidak tersedia.", "info"
-    if val <= 25:
-        return f"💎 Pasar Ketakutan Ekstrem ({val} - {kelas}) — Secara kontrarian, area ini sering menjadi zona akumulasi.", "success"
-    elif val >= 75:
-        return f"🚨 Pasar Euforia Ekstrem ({val} - {kelas}) — Pelaku pasar terlalu serakah, waspada koreksi mendadak.", "warning"
-    return f"⚖️ Psikologi Pasar Terjaga ({val} - {kelas}) — Sentimen ritel global berada di area moderat.", "info"
+    s_vol = max(-0.70, min(0.70, (rasio_volume - 1.0) * 1.7))
+    s_kontra = max(-0.45, min(0.45, (1.05 - rasio_akun) * 0.40))
+    bonus_jebakan = -0.35 if (rasio_akun > 1.8 and rasio_volume < 0.92) else (0.35 if (rasio_akun < 0.72 and rasio_volume > 1.12) else 0.0)
+    arah_vol = 1.0 if rasio_volume >= 1.0 else -1.0
+    s_oi = max(-0.30, min(0.30, (oi_chg / 5.0) * arah_vol))
+    s_ob = max(-0.25, min(0.25, ob_imb * 0.6))
+    s_fund = max(-0.30, min(0.30, (-funding_rate) * 10.0)) if funding_rate is not None else 0.0
+    skor_derivatif = max(-1.0, min(1.0, s_vol + s_kontra + bonus_jebakan + s_oi + s_ob + s_fund))
 
-def cek_berita_dan_makro(skor_berita, label_berita, dxy_chg, label_dxy, kode="", skor_koin=0, jml_berita_koin=0):
-    info_koin = ""
-    if kode and jml_berita_koin > 0:
-        info_koin = f" | Berita Khusus {kode}: {jml_berita_koin} artikel ({skor_koin:+d} poin)"
-    elif kode:
-        info_koin = f" | Berita Khusus {kode}: Tidak ada berita spesifik"
-
-    if label_berita == "Bullish" or "Bullish" in label_dxy:
-        return f"🟢 Sentimen Eksternal Mendukung (Berita Global: {label_berita} / {skor_berita:+d} poin | DXY: {label_dxy}{info_koin}).", "success"
-    elif label_berita == "Bearish" or "Bearish" in label_dxy:
-        return f"🔴 Sentimen Eksternal Menekan (Berita Global: {label_berita} / {skor_berita:+d} poin | DXY: {label_dxy}{info_koin}).", "warning"
-    return f"⚖️ Sentimen Eksternal Netral (Berita Global: {label_berita} / {skor_berita:+d} poin | DXY: {label_dxy}{info_koin}).", "info"
-
-def buat_kesimpulan(rasio_akun, rasio_volume, teknikal, funding_rate, skor_global, period="5m", skor_berita_koin=0):
-    s_vol = max(-0.75, min(0.75, (rasio_volume - 1.0) * 1.8))
-    s_kontra = max(-0.55, min(0.55, (1.05 - rasio_akun) * 0.45))
-
-    bonus_jebakan = 0.0
-    if rasio_akun > 1.8 and rasio_volume < 0.92:
-        bonus_jebakan = -0.35
-    elif rasio_akun < 0.72 and rasio_volume > 1.12:
-        bonus_jebakan = 0.35
-
-    skor_derivatif = max(-1.0, min(1.0, s_vol + s_kontra + bonus_jebakan))
-
-    price = teknikal["close_ref"]
-    rsi = teknikal["rsi"]
-    rsi_naik = teknikal["rsi_naik"]
-    ema20 = teknikal["ema20"]
-    ema50 = teknikal["ema50"]
-
-    uptrend = price > ema20 and ema20 > ema50
-    downtrend = price < ema20 and ema20 < ema50
-    jarak_ema = ((price - ema20) / ema20) * 100 if ema20 > 0 else 0.0
-    skor_tren = max(-0.85, min(0.85, jarak_ema * 0.35))
-    if uptrend:
-        skor_tren = max(skor_tren, 0.45)
-    elif downtrend:
-        skor_tren = min(skor_tren, -0.45)
-
-    if rsi <= 30:
-        skor_rsi = 0.75 if (rsi_naik or not downtrend) else 0.10
-    elif rsi >= 70:
-        skor_rsi = -0.75 if (not rsi_naik or not uptrend) else -0.15
-    else:
-        skor_rsi = ((rsi - 50.0) / 20.0) * 0.50
-
-    skor_teknikal = max(-1.0, min(1.0, (skor_tren * 0.60) + (skor_rsi * 0.40)))
-
-    if funding_rate is None:
-        skor_funding = 0.0
-    else:
-        skor_funding = max(-0.85, min(0.85, (-funding_rate) * 20.0))
+    skor_onchain = data_onchain.get("skor_onchain", 0.0)
 
     s_koin = max(-1.0, min(1.0, skor_berita_koin / 2.0))
-    skor_sentimen_total = (skor_global * 0.70) + (s_koin * 0.30) if skor_berita_koin != 0 else skor_global
+    skor_sentimen = (data_global["skor_sentimen"] * 0.65) + (s_koin * 0.35) if skor_berita_koin != 0 else data_global["skor_sentimen"]
 
-    if period == "5m":
-        b_deriv, b_tek, b_fund, b_sent = 0.45, 0.40, 0.10, 0.05
-    elif period == "1H":
-        b_deriv, b_tek, b_fund, b_sent = 0.35, 0.35, 0.15, 0.15
+    price = teknikal["close_ref"]
+    rsi = teknikal["rsi"]
+    ema20 = teknikal["ema20"]
+    ema50 = teknikal["ema50"]
+    macd_hist = teknikal["macd_hist"]
+    bb_pos = teknikal["bb_pos"]
+
+    uptrend = price > ema20 and ema20 > ema50
+    downtrend = price < ema20 and ema20 < ema50
+    skor_ema = 0.55 if uptrend else (-0.55 if downtrend else ((price - ema20) / ema20 * 10 if ema20 > 0 else 0.0))
+    skor_ema = max(-0.85, min(0.85, skor_ema))
+
+    skor_macd = 0.35 if macd_hist > 0 else -0.35
+    if rsi <= 30 or bb_pos < 0.10:
+        skor_rsi_bb = 0.60
+    elif rsi >= 70 or bb_pos > 0.90:
+        skor_rsi_bb = -0.60
     else:
-        b_deriv, b_tek, b_fund, b_sent = 0.25, 0.35, 0.15, 0.25
+        skor_rsi_bb = ((rsi - 50.0) / 25.0) * 0.40
+
+    skor_teknikal = max(-1.0, min(1.0, (skor_ema * 0.45) + (skor_macd * 0.30) + (skor_rsi_bb * 0.25)))
+
+    if period == "1D":
+        b_makro, b_lik, b_onchain, b_sent, b_tek = 0.35, 0.25, 0.20, 0.12, 0.08
+    elif period == "1H":
+        b_makro, b_lik, b_onchain, b_sent, b_tek = 0.25, 0.35, 0.15, 0.12, 0.13
+    else:
+        b_makro, b_lik, b_onchain, b_sent, b_tek = 0.15, 0.45, 0.10, 0.10, 0.20
 
     skor_total = (
-        (skor_derivatif * b_deriv)
+        (skor_makro * b_makro)
+        + (skor_derivatif * b_lik)
+        + (skor_onchain * b_onchain)
+        + (skor_sentimen * b_sent)
         + (skor_teknikal * b_tek)
-        + (skor_funding * b_fund)
-        + (skor_sentimen_total * b_sent)
     )
 
     persen_beli = max(0.0, min(100.0, ((skor_total + 1.0) / 2.0) * 100.0))
     persen_jual = 100.0 - persen_beli
 
-    if persen_beli >= 63:
+    rincian_pilar = {
+        "makro": (skor_makro, b_makro * 100),
+        "likuiditas": (skor_derivatif, b_lik * 100),
+        "onchain": (skor_onchain, b_onchain * 100),
+        "sentimen": (skor_sentimen, b_sent * 100),
+        "teknikal": (skor_teknikal, b_tek * 100),
+    }
+
+    if persen_beli >= 61:
         return (
             "Beli",
             f"{persen_beli:.0f}%",
-            "🟢 KESIMPULAN: PELUANG BELI (LONG)",
-            f"Arus dana derivatif, struktur EMA/RSI, dan konteks pasar pada timeframe **{period}** selaras mendukung kenaikan (**{persen_beli:.1f}%**).",
+            "🟢 KESIMPULAN 5 PILAR: PELUANG BELI (LONG)",
+            f"Konsensus terbobot dari Makro, Likuiditas Derivatif, On-Chain, Sentimen, dan Teknikal pada **{period}** mengarah naik (**{persen_beli:.1f}%**).",
             persen_beli,
             persen_jual,
             "success",
+            rincian_pilar,
         )
-    elif persen_jual >= 63:
+    elif persen_jual >= 61:
         return (
             "Jual",
             f"{persen_jual:.0f}%",
-            "🔴 KESIMPULAN: PELUANG JUAL (SHORT)",
-            f"Tekanan jual derivatif, struktur EMA/RSI, dan konteks pasar pada timeframe **{period}** selaras mendukung penurunan (**{persen_jual:.1f}%**).",
+            "🔴 KESIMPULAN 5 PILAR: PELUANG JUAL (SHORT)",
+            f"Tekanan terbobot dari 5 pilar analisis pada timeframe **{period}** mengarah turun (**{persen_jual:.1f}%**).",
             persen_beli,
             persen_jual,
             "error",
+            rincian_pilar,
         )
     return (
         "Tahan",
         f"{max(persen_beli, persen_jual):.0f}%",
-        "🟡 KESIMPULAN: TAHAN / WAIT & SEE",
-        f"Sinyal antar indikator pada timeframe **{period}** belum mencapai konsensus kuat (ambang minimal 63%). Hindari masuk posisi terburu-buru.",
+        "🟡 KESIMPULAN 5 PILAR: TAHAN / WAIT & SEE",
+        f"Skor gabungan 5 pilar pada **{period}** masih netral (di bawah ambang konfirmasi 61%). Tunggu keselarasan arus modal.",
         persen_beli,
         persen_jual,
         "warning",
+        rincian_pilar,
     )
 
 
 
 
 
+# ==========================================
+# BAGIAN 6 dari 9: CACHING, MTF & GAYA CSS UI
+# ==========================================
 @st.cache_data(ttl=25, show_spinner=False)
-def _cached_ls_5m(kode):
-    val, _ = get_okx_long_short(kode, "5m")
-    return val
-
-@st.cache_data(ttl=25, show_spinner=False)
-def _cached_vol_5m(kode):
+def _cached_data_5m(kode):
+    ls, _ = get_okx_long_short(kode, "5m")
     vol, w_l, w_s, _ = get_okx_whale_volume(kode, "5m")
-    return vol, w_l, w_s
-
-@st.cache_data(ttl=25, show_spinner=False)
-def _cached_tek_5m(kode):
+    _, oi_chg, _ = get_okx_open_interest(kode, "5m")
     tek, _ = get_okx_teknikal(kode, "5m")
-    return tek
+    return ls, vol, w_l, w_s, oi_chg, tek
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _cached_data_1h(kode):
     ls, _ = get_okx_long_short(kode, "1H")
     vol, w_l, w_s, _ = get_okx_whale_volume(kode, "1H")
+    _, oi_chg, _ = get_okx_open_interest(kode, "1H")
     tek, _ = get_okx_teknikal(kode, "1H")
-    return ls, vol, w_l, w_s, tek
+    return ls, vol, w_l, w_s, oi_chg, tek
 
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_data_1d(kode):
     ls, _ = get_okx_long_short(kode, "1D")
     vol, w_l, w_s, _ = get_okx_whale_volume(kode, "1D")
+    _, oi_chg, _ = get_okx_open_interest(kode, "1D")
     tek, _ = get_okx_teknikal(kode, "1D")
-    return ls, vol, w_l, w_s, tek
+    return ls, vol, w_l, w_s, oi_chg, tek
 
-@st.cache_data(ttl=30, show_spinner=False)
-def _cached_fund(kode):
+@st.cache_data(ttl=25, show_spinner=False)
+def _cached_fund_dan_ob(kode):
     fund, _ = get_okx_funding_rate(kode)
-    return fund
+    ob_imb = get_okx_orderbook_imbalance(kode)
+    return fund, ob_imb
 
 def muat_data_koin_mtf(kode):
     with ThreadPoolExecutor(max_workers=4) as pool:
-        f_fund = pool.submit(_cached_fund, kode)
-        f_ls5 = pool.submit(_cached_ls_5m, kode)
-        f_v5 = pool.submit(_cached_vol_5m, kode)
-        f_t5 = pool.submit(_cached_tek_5m, kode)
+        f_fob = pool.submit(_cached_fund_dan_ob, kode)
+        f_5m = pool.submit(_cached_data_5m, kode)
         f_1h = pool.submit(_cached_data_1h, kode)
         f_1d = pool.submit(_cached_data_1d, kode)
 
-        fund = f_fund.result()
-        ls5 = f_ls5.result()
-        v5, wl5, ws5 = f_v5.result()
-        t5 = f_t5.result()
-        ls1h, v1h, wl1h, ws1h, t1h = f_1h.result()
-        ls1d, v1d, wl1d, ws1d, t1d = f_1d.result()
+        fund, ob_imb = f_fob.result()
+        ls5, v5, wl5, ws5, oi5, t5 = f_5m.result()
+        ls1h, v1h, wl1h, ws1h, oi1h, t1h = f_1h.result()
+        ls1d, v1d, wl1d, ws1d, oi1d, t1d = f_1d.result()
 
     return {
-        "5m": {"rasio_akun": ls5, "rasio_volume": v5, "whale_long": wl5, "whale_short": ws5, "funding_rate": fund, "teknikal": t5},
-        "1H": {"rasio_akun": ls1h, "rasio_volume": v1h, "whale_long": wl1h, "whale_short": ws1h, "funding_rate": fund, "teknikal": t1h},
-        "1D": {"rasio_akun": ls1d, "rasio_volume": v1d, "whale_long": wl1d, "whale_short": ws1d, "funding_rate": fund, "teknikal": t1d},
+        "5m": {"rasio_akun": ls5, "rasio_volume": v5, "whale_long": wl5, "whale_short": ws5, "oi_chg": oi5, "ob_imb": ob_imb, "funding_rate": fund, "teknikal": t5},
+        "1H": {"rasio_akun": ls1h, "rasio_volume": v1h, "whale_long": wl1h, "whale_short": ws1h, "oi_chg": oi1h, "ob_imb": ob_imb, "funding_rate": fund, "teknikal": t1h},
+        "1D": {"rasio_akun": ls1d, "rasio_volume": v1d, "whale_long": wl1d, "whale_short": ws1d, "oi_chg": oi1d, "ob_imb": ob_imb, "funding_rate": fund, "teknikal": t1d},
     }
 
 def evaluasi_konfluensi_mtf(s_1d, s_1h, s_5m):
@@ -633,88 +917,29 @@ if "halaman" not in st.session_state:
 if "koin_terpilih" not in st.session_state:
     st.session_state["koin_terpilih"] = "BTC"
 if "timeframe" not in st.session_state:
-    st.session_state["timeframe"] = "1H"
+    st.session_state["timeframe"] = "1D"
 
 st.markdown(
     """
     <style>
-    .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 2rem;
-        max-width: 850px;
-    }
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; max-width: 1120px; }
+    [data-testid="stMetricValue"] { font-size: 1.35rem !important; }
+    [data-testid="stMetricLabel"] { font-size: 0.85rem !important; }
     div.stButton > button[kind="primary"] {
-        background-color: #10893E;
-        border-color: #10893E;
-        color: white;
-        width: 100%;
-        border-radius: 8px;
-        font-weight: 600;
-        padding: 0.45rem 0.75rem;
-        margin-top: 6px;
+        background-color: #10893E; border-color: #10893E; color: white;
+        width: 100%; border-radius: 8px; font-weight: 600; padding: 0.45rem 0.75rem; margin-top: 6px;
     }
-    div.stButton > button[kind="primary"]:hover {
-        background-color: #0b6b2f;
-        border-color: #0b6b2f;
-    }
-    .coin-card {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 4px 2px 6px 2px;
-    }
-    .coin-name {
-        font-size: 1.05rem;
-        font-weight: 700;
-        margin: 0;
-    }
-    .coin-price {
-        font-size: 0.92rem;
-        opacity: 0.85;
-    }
-    .mtf-grid {
-        display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        gap: 8px;
-        margin: 6px 0 6px 0;
-    }
-    .mtf-box {
-        border-radius: 8px;
-        padding: 6px 8px;
-        text-align: center;
-        font-size: 0.82rem;
-    }
-    .mtf-label {
-        font-size: 0.74rem;
-        opacity: 0.75;
-        margin-bottom: 2px;
-    }
-    .badge-beli {
-        background-color: rgba(16, 137, 62, 0.16);
-        color: #16a34a;
-        border: 1px solid rgba(22, 163, 74, 0.4);
-        font-weight: 700;
-    }
-    .badge-jual {
-        background-color: rgba(220, 38, 38, 0.16);
-        color: #ef4444;
-        border: 1px solid rgba(239, 68, 68, 0.4);
-        font-weight: 700;
-    }
-    .badge-tahan {
-        background-color: rgba(217, 119, 6, 0.16);
-        color: #f59e0b;
-        border: 1px solid rgba(245, 158, 11, 0.4);
-        font-weight: 700;
-    }
-    .konfluensi-bar {
-        font-size: 0.8rem;
-        font-weight: 600;
-        padding: 5px 8px;
-        border-radius: 6px;
-        background-color: rgba(128, 128, 128, 0.08);
-        margin-bottom: 4px;
-    }
+    div.stButton > button[kind="primary"]:hover { background-color: #0b6b2f; border-color: #0b6b2f; }
+    .coin-card { display: flex; justify-content: space-between; align-items: center; padding: 4px 2px 6px 2px; }
+    .coin-name { font-size: 1.05rem; font-weight: 700; margin: 0; }
+    .coin-price { font-size: 0.92rem; opacity: 0.85; }
+    .mtf-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 6px 0; }
+    .mtf-box { border-radius: 8px; padding: 6px 8px; text-align: center; font-size: 0.82rem; }
+    .mtf-label { font-size: 0.74rem; opacity: 0.75; margin-bottom: 2px; }
+    .badge-beli { background-color: rgba(16, 137, 62, 0.16); color: #16a34a; border: 1px solid rgba(22, 163, 74, 0.4); font-weight: 700; }
+    .badge-jual { background-color: rgba(220, 38, 38, 0.16); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.4); font-weight: 700; }
+    .badge-tahan { background-color: rgba(217, 119, 6, 0.16); color: #f59e0b; border: 1px solid rgba(245, 158, 11, 0.4); font-weight: 700; }
+    .konfluensi-bar { font-size: 0.8rem; font-weight: 600; padding: 5px 8px; border-radius: 6px; background-color: rgba(128, 128, 128, 0.08); margin-bottom: 4px; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -724,97 +949,91 @@ st.markdown(
 
 
 
-if st.session_state["halaman"] == "utama":
-    st.markdown("<h3 style='text-align: center; margin-bottom: 0.2rem;'>📊 PREFERENSI SINYAL KEHIDUPAN</h3>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; font-size: 0.85rem; opacity: 0.75; margin-bottom: 1rem;'>Sinyal Derivatif, Tren EMA & Sentimen Pasar (5m Live • 1H & 1D Closed)</p>", unsafe_allow_html=True)
 
-    if st.button("🔄 Refresh", use_container_width=True):
-        _cached_ls_5m.clear()
-        _cached_vol_5m.clear()
-        _cached_tek_5m.clear()
+# ==========================================
+# BAGIAN 7 dari 8: HALAMAN UTAMA DASHBOARD
+# ==========================================
+if st.session_state["halaman"] == "utama":
+    st.markdown("<h3 style='text-align: center; margin-bottom: 0.2rem;'>📊 PREFERENSI SINYAL 5 PILAR PRO</h3>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; font-size: 0.85rem; opacity: 0.75; margin-bottom: 1rem;'>Makro (35%) • Likuiditas (25%) • On-Chain (20%) • Sentimen (12%) • Teknikal (8%)</p>", unsafe_allow_html=True)
+
+    if st.button("🔄 Refresh Semua Data", use_container_width=True):
+        _cached_data_5m.clear()
         _cached_data_1h.clear()
         _cached_data_1d.clear()
-        _cached_fund.clear()
+        _cached_fund_dan_ob.clear()
         _raw_all_prices.clear()
-        get_sentimen_global.clear()
+        get_makro_dan_sentimen.clear()
+        get_onchain_dan_tokenomics.clear()
         st.rerun()
 
-    with ThreadPoolExecutor(max_workers=3) as pool_top:
+    with ThreadPoolExecutor(max_workers=4) as pool_top:
         f_p = pool_top.submit(_raw_all_prices)
         f_i = pool_top.submit(_raw_usd_to_idr)
-        f_g = pool_top.submit(get_sentimen_global)
+        f_g = pool_top.submit(get_makro_dan_sentimen)
+        f_o = pool_top.submit(get_onchain_dan_tokenomics)
         all_prices = f_p.result()
         kurs_idr, sumber_kurs = f_i.result()
         data_global = f_g.result()
+        data_onchain_all = f_o.result()
 
     with st.container(border=True):
-        st.markdown("**🌐 Kondisi Sentimen Global Saat Ini**")
-        g1, g2, g3 = st.columns(3)
-
-        if data_global["fng_val"] is not None:
-            fng_v = data_global["fng_val"]
-            fng_cls = data_global["fng_class"]
-            ikon_fng = "🟢" if fng_v <= 40 else ("🔴" if fng_v >= 65 else "🟡")
-            g1.markdown(
-                f'<div style="font-size:0.85rem; opacity:0.8;">Fear & Greed</div>'
-                f'<div style="font-size:1.55rem; font-weight:700; line-height:1.2;">{fng_v} / 100</div>'
-                f'<div style="font-size:0.82rem; margin-top:2px;">{ikon_fng} {fng_cls}</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            g1.markdown('<div style="font-size:0.85rem; opacity:0.8;">Fear & Greed</div><div style="font-size:1.55rem; font-weight:700;">-</div><div style="font-size:0.82rem;">⚪ Tidak Tersedia</div>', unsafe_allow_html=True)
+        st.markdown("**🌐 Pilar 1 & 4: Makroekonomi Global & Psikologi Pasar**")
+        g1, g2, g3, g4 = st.columns(4)
 
         if data_global["dxy_val"] is not None:
-            dxy_v = data_global["dxy_val"]
             dxy_c = data_global["dxy_chg"]
-            lbl_dxy = data_global["label_dxy"]
-            ikon_dxy = "🟢" if "Bullish" in lbl_dxy else ("🔴" if "Bearish" in lbl_dxy else "🟡")
-            g2.markdown(
-                f'<div style="font-size:0.85rem; opacity:0.8;">Dolar (DXY)</div>'
-                f'<div style="font-size:1.55rem; font-weight:700; line-height:1.2;">{dxy_v:.2f}</div>'
-                f'<div style="font-size:0.82rem; margin-top:2px;">{ikon_dxy} {lbl_dxy} ({dxy_c:+.2f}%)</div>',
-                unsafe_allow_html=True,
-            )
+            g1.metric("Dolar (DXY)", f"{data_global['dxy_val']:.2f}", f"{dxy_c:+.2f}%", delta_color="inverse")
         else:
-            g2.markdown('<div style="font-size:0.85rem; opacity:0.8;">Dolar (DXY)</div><div style="font-size:1.55rem; font-weight:700;">-</div><div style="font-size:0.82rem;">⚪ Tidak Tersedia</div>', unsafe_allow_html=True)
+            g1.metric("Dolar (DXY)", "-")
 
-        lbl_brt = data_global["label_berita"]
-        skor_brt = data_global["skor_berita"]
-        ikon_brt = "🟢" if lbl_brt == "Bullish" else ("🔴" if lbl_brt == "Bearish" else "🟡")
-        g3.markdown(
-            f'<div style="font-size:0.85rem; opacity:0.8;">Skor Berita</div>'
-            f'<div style="font-size:1.55rem; font-weight:700; line-height:1.2;">{skor_brt:+d} Poin</div>'
-            f'<div style="font-size:0.82rem; margin-top:2px;">{ikon_brt} {lbl_brt}</div>',
-            unsafe_allow_html=True,
-        )
+        if data_global["us10y_val"] is not None:
+            y_c = data_global["us10y_chg"]
+            g2.metric("Yield US 10Y", f"{data_global['us10y_val']:.2f}%", f"{y_c:+.2f}%", delta_color="inverse")
+        else:
+            g2.metric("Yield US 10Y", "-")
+
+        if data_global["spx_val"] is not None:
+            s_c = data_global["spx_chg"]
+            g3.metric("S&P 500 (Institusi)", f"{data_global['spx_val']:,.0f}", f"{s_c:+.2f}%")
+        else:
+            g3.metric("S&P 500", "-")
+
+        if data_global["fng_val"] is not None:
+            g4.metric("Fear & Greed", f"{data_global['fng_val']}/100", data_global["fng_class"])
+        else:
+            g4.metric("Fear & Greed", "-")
 
     slot_koin = {kode: st.empty() for kode, _ in DAFTAR_KOIN}
     for kode, nama in DAFTAR_KOIN:
         with slot_koin[kode].container(border=True):
-            st.caption(f"⏳ Memuat {nama} ({kode})...")
+            st.caption(f"⏳ Memuat analisis 5 pilar {nama} ({kode})...")
 
     def _render_kartu(kode, nama, data_mtf):
         harga = all_prices.get(kode)
         _, skor_b_koin = analisis_berita_spesifik_koin(kode, data_global["judul_berita"])
+        onchain_koin = data_onchain_all.get(kode, {})
 
         ringkasan = {}
         html_grid = '<div class="mtf-grid">'
-        for tf, label_tf in (("5m", "5m (Live)"), ("1H", "1H (Closed)"), ("1D", "1D (Closed)")):
+        for tf, label_tf in (("5m", "5m (Scalp)"), ("1H", "1H (Intraday)"), ("1D", "1D (Pilar Utama)")):
             d_tf = data_mtf.get(tf, {})
             rasio_akun = d_tf.get("rasio_akun")
             rasio_volume = d_tf.get("rasio_volume")
             teknikal = d_tf.get("teknikal")
-            funding_rate = d_tf.get("funding_rate")
 
             if rasio_akun is not None and rasio_volume is not None and teknikal is not None:
                 if not harga:
                     harga = teknikal["price"]
-                sinyal_singkat, persen_str, _, _, _, _, _ = buat_kesimpulan(
-                    rasio_akun,
-                    rasio_volume,
-                    teknikal,
-                    funding_rate,
-                    data_global["skor_global"],
+                sinyal_singkat, persen_str, _, _, _, _, _, _ = buat_kesimpulan_5_pilar(
+                    rasio_akun=rasio_akun,
+                    rasio_volume=rasio_volume,
+                    oi_chg=d_tf.get("oi_chg", 0.0),
+                    ob_imb=d_tf.get("ob_imb", 0.0),
+                    teknikal=teknikal,
+                    funding_rate=d_tf.get("funding_rate"),
+                    data_global=data_global,
+                    data_onchain=onchain_koin,
                     period=tf,
                     skor_berita_koin=skor_b_koin,
                 )
@@ -853,7 +1072,7 @@ if st.session_state["halaman"] == "utama":
                 unsafe_allow_html=True,
             )
 
-            if st.button(f"Lihat Detail {nama}", key=f"btn_{kode}", type="primary"):
+            if st.button(f"Lihat Rincian 5 Pilar {nama}", key=f"btn_{kode}", type="primary"):
                 st.session_state["koin_terpilih"] = kode
                 st.session_state["halaman"] = "detail"
                 st.rerun()
@@ -866,14 +1085,14 @@ if st.session_state["halaman"] == "utama":
 
     if kurs_idr is not None:
         st.caption(f"💱 Kurs aktif: 1 USD = Rp {kurs_idr:,.0f} (via {sumber_kurs})")
-    else:
-        st.caption("💱 Kurs Rupiah tidak tersedia, harga ditampilkan dalam USD.")
 
 
 
 
 
-
+# ==========================================
+# BAGIAN 8 dari 9: DETAIL KESIMPULAN, RISK ATR & BACKTEST
+# ==========================================
 else:
     col_back, col_tf_det = st.columns((1.2, 1.8), vertical_alignment="bottom")
     with col_back:
@@ -883,52 +1102,49 @@ else:
 
     with col_tf_det:
         tf_options = ("5m", "1H", "1D")
-        idx_tf = tf_options.index(st.session_state["timeframe"]) if st.session_state["timeframe"] in tf_options else 1
-        period = st.selectbox("⏱️ Time Frame", tf_options, index=idx_tf, key="tf_detail")
+        idx_tf = tf_options.index(st.session_state["timeframe"]) if st.session_state["timeframe"] in tf_options else 2
+        period = st.selectbox("⏱️ Time Frame Analisis", tf_options, index=idx_tf, key="tf_detail")
         st.session_state["timeframe"] = period
 
     kode_aktif = st.session_state["koin_terpilih"]
     nama_aktif = dict(DAFTAR_KOIN).get(kode_aktif, kode_aktif)
 
-    st.markdown(f"### 📊 Detail {nama_aktif} ({kode_aktif})")
+    st.markdown(f"### 📊 Analisis 5 Pilar Pro: {nama_aktif} ({kode_aktif})")
 
     data_mtf_aktif = muat_data_koin_mtf(kode_aktif)
     data_k = data_mtf_aktif.get(period, {})
     kurs_idr, sumber_kurs = _raw_usd_to_idr()
-    data_global = get_sentimen_global()
+    data_global = get_makro_dan_sentimen()
+    data_onchain_all = get_onchain_dan_tokenomics()
+    onchain_aktif = data_onchain_all.get(kode_aktif, {})
 
     rasio_akun = data_k.get("rasio_akun")
     rasio_volume = data_k.get("rasio_volume")
     whale_long = data_k.get("whale_long")
     whale_short = data_k.get("whale_short")
+    oi_chg = data_k.get("oi_chg", 0.0)
+    ob_imb = data_k.get("ob_imb", 0.0)
     funding_rate = data_k.get("funding_rate")
     teknikal = data_k.get("teknikal")
 
     if rasio_akun is not None and rasio_volume is not None and teknikal is not None:
         harga = teknikal["price"]
-        nilai_rsi = teknikal["rsi"]
-        long_pct = (rasio_akun / (1 + rasio_akun)) * 100
-        short_pct = 100 - long_pct
-
         berita_koin, skor_b_koin = analisis_berita_spesifik_koin(kode_aktif, data_global["judul_berita"])
-
         teks_harga = format_harga_koin(kode_aktif, harga, kurs_idr)
-        label_harga = (
-            f"Harga {kode_aktif}-USDT Saat Ini"
-            if (kode_aktif == "BTC" or kurs_idr is None)
-            else f"Harga {kode_aktif}-IDR (Kurs Rp{kurs_idr:,.0f} via {sumber_kurs})"
-        )
 
         with st.container(border=True):
-            st.metric(label=label_harga, value=teks_harga)
+            st.metric(label=f"Harga {kode_aktif} Saat Ini", value=teks_harga)
 
-        st.subheader("🎯 Kesimpulan Sinyal")
-        _, _, rek_judul, rek_ket, p_beli, p_jual, rek_warna = buat_kesimpulan(
-            rasio_akun,
-            rasio_volume,
-            teknikal,
-            funding_rate,
-            data_global["skor_global"],
+        st.subheader("🎯 Kesimpulan Terbobot 5 Pilar")
+        sinyal_utama, _, rek_judul, rek_ket, p_beli, p_jual, rek_warna, rincian = buat_kesimpulan_5_pilar(
+            rasio_akun=rasio_akun,
+            rasio_volume=rasio_volume,
+            oi_chg=oi_chg,
+            ob_imb=ob_imb,
+            teknikal=teknikal,
+            funding_rate=funding_rate,
+            data_global=data_global,
+            data_onchain=onchain_aktif,
             period=period,
             skor_berita_koin=skor_b_koin,
         )
@@ -936,107 +1152,138 @@ else:
 
         with st.container(border=True):
             k1, k2 = st.columns(2)
-            k1.metric("Sinyal Beli (Long)", f"{p_beli:.1f}%")
-            k2.metric("Sinyal Jual (Short)", f"{p_jual:.1f}%")
+            k1.metric("Probabilitas Beli (Long)", f"{p_beli:.1f}%")
+            k2.metric("Probabilitas Jual (Short)", f"{p_jual:.1f}%")
 
-        st.subheader("🔍 Rincian 6 Indikator")
+        st.caption(f"**Kontribusi Skor per Pilar pada Timeframe {period}:**")
+        label_pilar = [
+            ("1. Makro", "makro"),
+            ("2. Likuiditas", "likuiditas"),
+            ("3. On-Chain", "onchain"),
+            ("4. Sentimen", "sentimen"),
+            ("5. Teknikal", "teknikal"),
+        ]
+        baris_p1 = st.columns(3)
+        baris_p2 = st.columns(2)
+        for idx_p, (judul_p, key_p) in enumerate(label_pilar):
+            skor_p, bobot_p = rincian[key_p]
+            ikon_p = "🟢" if skor_p > 0.1 else ("🔴" if skor_p < -0.1 else "🟡")
+            target_col = baris_p1[idx_p] if idx_p < 3 else baris_p2[idx_p - 3]
+            target_col.metric(f"{judul_p} ({bobot_p:.0f}%)", f"{ikon_p} {skor_p:+.2f}")
 
-        with st.container(border=True):
-            st.markdown("**1. Posisi Akun Ritel (Long/Short Account Ratio)**")
-            c1, c2, c3 = st.columns(3)
-            c1.metric("Rasio L/S", f"{rasio_akun:.2f}")
-            c2.metric("Akun Long", f"{long_pct:.1f}%")
-            c3.metric("Akun Short", f"{short_pct:.1f}%")
-            pesan_ls, warna_ls = cek_long_short(rasio_akun)
-            getattr(st, warna_ls)(pesan_ls)
+        st.subheader("🛡️ Kalkulator Manajemen Risiko Otomatis (Berbasis ATR 14)")
+        risk_data = hitung_manajemen_risiko_atr(harga, teknikal.get("atr14", 0.0), sinyal_utama)
+        if risk_data:
+            with st.container(border=True):
+                arah_label = "LONG (Beli)" if risk_data["arah"] == "LONG" else "SHORT (Jual)"
+                catatan_tahan = " *(Simulasi skenario arah dominan saat sinyal Tahan)*" if sinyal_utama == "Tahan" else ""
+                st.markdown(f"**Skenario Posisi: {arah_label}**{catatan_tahan}")
 
-        with st.container(border=True):
-            st.markdown("**2. Agresivitas Volume Pasar (Taker Volume)**")
-            w1, w2, w3 = st.columns(3)
-            w1.metric("Rasio Vol", f"{rasio_volume:.2f}")
-            w2.metric("Beli", f"{whale_long:.1f}%")
-            w3.metric("Jual", f"{whale_short:.1f}%")
-            judul_whale, pesan_whale, warna_whale = cek_ritel_vs_whale(rasio_akun, rasio_volume)
-            getattr(st, warna_whale)(f"**{judul_whale}**\n\n{pesan_whale}")
-
-        with st.container(border=True):
-            st.markdown("**3. Struktur Tren (EMA 20/50) & Momentum (RSI 14)**")
-            t1, t2, t3 = st.columns(3)
-            t1.metric("RSI (14)", f"{nilai_rsi:.2f}", delta="Naik" if teknikal["rsi_naik"] else "Turun")
-            t2.metric("EMA 20", format_harga_koin(kode_aktif, teknikal["ema20"], kurs_idr))
-            t3.metric("EMA 50", format_harga_koin(kode_aktif, teknikal["ema50"], kurs_idr))
-            pesan_rsi, warna_rsi = cek_tren_dan_rsi(teknikal)
-            getattr(st, warna_rsi)(pesan_rsi)
-
-        with st.container(border=True):
-            st.markdown("**4. Biaya Pendanaan Futures (Funding Rate)**")
-            st.metric("Funding Rate", f"{funding_rate:+.4f}%" if funding_rate is not None else "-")
-            pesan_fr, warna_fr = cek_funding_rate(funding_rate)
-            getattr(st, warna_fr)(pesan_fr)
-
-        with st.container(border=True):
-            st.markdown("**5. Psikologi Pasar Global (Fear & Greed Index)**")
-            if data_global["fng_val"] is not None:
-                fng_v = data_global["fng_val"]
-                fng_cls = data_global["fng_class"]
-                ikon_fng = "🟢" if fng_v <= 40 else ("🔴" if fng_v >= 65 else "🟡")
-                st.markdown(
-                    f'<div style="font-size:0.85rem; opacity:0.8;">Skor Psikologi</div>'
-                    f'<div style="font-size:1.6rem; font-weight:700; line-height:1.2;">{fng_v} / 100</div>'
-                    f'<div style="font-size:0.85rem; margin-top:2px; margin-bottom:8px;">{ikon_fng} {fng_cls}</div>',
-                    unsafe_allow_html=True,
+                r1, r2 = st.columns(2)
+                r1.metric("Harga Entry", format_harga_koin(kode_aktif, risk_data["entry"], kurs_idr))
+                r2.metric(
+                    "Stop-Loss (1.5x ATR)",
+                    format_harga_koin(kode_aktif, risk_data["sl"], kurs_idr),
+                    f"-{risk_data['risiko_pct']:.2f}%",
+                    delta_color="inverse",
                 )
-            else:
-                st.metric("Skor Psikologi", "-")
-            pesan_fng, warna_fng = cek_fear_greed(data_global["fng_val"], data_global["fng_class"])
-            getattr(st, warna_fng)(pesan_fng)
 
-        with st.container(border=True):
-            st.markdown("**6. Narasi Berita & Makroekonomi (DXY)**")
-            m1, m2 = st.columns(2)
-            lbl_brt_det = data_global["label_berita"]
-            skor_brt_det = data_global["skor_berita"]
-            ikon_b_det = "🟢" if lbl_brt_det == "Bullish" else ("🔴" if lbl_brt_det == "Bearish" else "🟡")
-            m1.markdown(
-                f'<div style="font-size:0.85rem; opacity:0.8;">Skor Berita Global</div>'
-                f'<div style="font-size:1.55rem; font-weight:700; line-height:1.2;">{skor_brt_det:+d} Poin</div>'
-                f'<div style="font-size:0.82rem; margin-top:2px; margin-bottom:8px;">{ikon_b_det} {lbl_brt_det}</div>',
-                unsafe_allow_html=True,
-            )
-            if data_global["dxy_val"] is not None:
-                dxy_v_det = data_global["dxy_val"]
-                dxy_c_det = data_global["dxy_chg"]
-                lbl_dxy_det = data_global["label_dxy"]
-                ikon_dxy_det = "🟢" if "Bullish" in lbl_dxy_det else ("🔴" if "Bearish" in lbl_dxy_det else "🟡")
-                m2.markdown(
-                    f'<div style="font-size:0.85rem; opacity:0.8;">Indeks Dolar (DXY)</div>'
-                    f'<div style="font-size:1.55rem; font-weight:700; line-height:1.2;">{dxy_v_det:.2f}</div>'
-                    f'<div style="font-size:0.82rem; margin-top:2px; margin-bottom:8px;">{ikon_dxy_det} {lbl_dxy_det} ({dxy_c_det:+.2f}%)</div>',
-                    unsafe_allow_html=True,
+                r3, r4 = st.columns(2)
+                r3.metric(
+                    "Take-Profit 1 (2.0x ATR)",
+                    format_harga_koin(kode_aktif, risk_data["tp1"], kurs_idr),
+                    f"+{risk_data['reward1_pct']:.2f}%",
                 )
-            else:
-                m2.metric("Indeks Dolar (DXY)", "-")
+                r4.metric(
+                    "Take-Profit 2 (3.5x ATR)",
+                    format_harga_koin(kode_aktif, risk_data["tp2"], kurs_idr),
+                    f"+{risk_data['reward2_pct']:.2f}%",
+                )
+                st.caption("Level SL & TP menyesuaikan volatilitas asli pasar (Average True Range 14) agar tidak mudah terkena sapuan harga wajar.")
 
-            pesan_bm, warna_bm = cek_berita_dan_makro(
-                data_global["skor_berita"],
-                data_global["label_berita"],
-                data_global["dxy_chg"],
-                data_global["label_dxy"],
-                kode=kode_aktif,
-                skor_koin=skor_b_koin,
-                jml_berita_koin=len(berita_koin),
-            )
-            getattr(st, warna_bm)(pesan_bm)
+        st.subheader(f"📈 Uji Historis / Backtest ({period} — 70 Candle Terakhir)")
+        bt = teknikal.get("backtest", {})
+        with st.container(border=True):
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Total Sinyal Uji", f"{bt.get('total_trades', 0)}x")
+            b2.metric("Win Rate", f"{bt.get('win_rate', 0.0):.1f}%")
+            b3.metric("Menang / Kalah", f"{bt.get('wins', 0)}W / {bt.get('losses', 0)}L")
+            net_pnl = bt.get("net_pnl_pct", 0.0)
+            b4.metric("Estimasi Net PnL", f"{net_pnl:+.2f}%", delta_color="normal")
+            st.caption("Simulasi dihitung berdasarkan perpotongan struktur tren EMA 20/50 + MACD dengan target TP 2.2x ATR dan batas risiko SL 1.5x ATR.")
+
+
+
+
+
+
+               # ==========================================
+        # BAGIAN 9 dari 9: RINCIAN INDIKATOR PER PILAR
+        # ==========================================
+        st.subheader("🔍 Rincian Indikator per Pilar")
+
+        # PILAR 1
+        with st.container(border=True):
+            st.markdown(f"**1. Makroekonomi & Likuiditas Institusi (Bobot {rincian['makro'][1]:.0f}%)**")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Indeks Dolar (DXY)", f"{data_global['dxy_val']:.2f}" if data_global["dxy_val"] else "-", f"{data_global['dxy_chg']:+.2f}%", delta_color="inverse")
+            m2.metric("Yield Obligasi US10Y", f"{data_global['us10y_val']:.2f}%" if data_global["us10y_val"] else "-", f"{data_global['us10y_chg']:+.2f}%", delta_color="inverse")
+            m3.metric("S&P 500 (Risk Appetite)", f"{data_global['spx_val']:,.0f}" if data_global["spx_val"] else "-", f"{data_global['spx_chg']:+.2f}%")
+            st.info("DXY dan Yield US10Y yang melemah mendorong likuiditas institusi masuk ke aset berisiko seperti kripto.")
+
+        # PILAR 2
+        with st.container(border=True):
+            st.markdown(f"**2. Likuiditas & Pasar Derivatif (Bobot {rincian['likuiditas'][1]:.0f}%)**")
+            d1, d2 = st.columns(2)
+            d1.metric("Rasio Akun L/S", f"{rasio_akun:.2f}")
+            d2.metric("Taker Beli/Jual", f"{rasio_volume:.2f}", f"Beli {whale_long:.0f}%")
+
+            d3, d4 = st.columns(2)
+            d3.metric("Perubahan OI", f"{oi_chg:+.2f}%")
+            d4.metric("Funding Rate", f"{funding_rate:+.4f}%" if funding_rate is not None else "-")
+            pesan_lik, warna_lik = cek_likuiditas_derivatif(rasio_akun, rasio_volume, oi_chg, ob_imb, funding_rate)
+            getattr(st, warna_lik)(pesan_lik)
+
+        # PILAR 3
+        with st.container(border=True):
+            st.markdown(f"**3. Data On-Chain & Tokenomics (Bobot {rincian['onchain'][1]:.0f}%)**")
+            o1, o2, o3 = st.columns(3)
+            tvl_v = onchain_aktif.get("tvl", 0.0)
+            tvl_str = f"$ {tvl_v / 1e9:.2f} Miliar" if tvl_v >= 1e9 else (f"$ {tvl_v / 1e6:.1f} Juta" if tvl_v > 0 else "N/A (Non-DeFi)")
+            o1.metric("TVL Ekosistem (DeFiLlama)", tvl_str)
+            o2.metric("Suplai Beredar (Anti-Unlock)", f"{onchain_aktif.get('rasio_suplai_pct', 0):.1f}%")
+            o3.metric("Perputaran Vol/MCap 24j", f"{onchain_aktif.get('turnover_pct', 0):.2f}%")
+            st.info("Rasio suplai beredar mendekati 100% menandakan minim risiko tekanan jual akibat jadwal token unlock.")
+
+        # PILAR 4
+        with st.container(border=True):
+            st.markdown(f"**4. Sentimen Pasar & Narasi Berita (Bobot {rincian['sentimen'][1]:.0f}%)**")
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Fear & Greed Index", f"{data_global['fng_val']}/100" if data_global["fng_val"] else "-", data_global["fng_class"])
+            s2.metric("Sentimen Berita Global", f"{data_global['skor_berita']:+d} Poin", data_global["label_berita"])
+            s3.metric(f"Berita Khusus {kode_aktif}", f"{len(berita_koin)} Artikel", f"{skor_b_koin:+d} Poin")
 
             if berita_koin:
-                with st.expander(f"🎯 Berita Khusus Menyebut {nama_aktif} ({len(berita_koin)} artikel)"):
+                with st.expander(f"🎯 Lihat Berita Khusus {nama_aktif}"):
                     for j in berita_koin:
                         st.markdown(f"- {j}")
-
-            if len(data_global["judul_berita"]) > 0:
-                sumber_label = f" ({data_global['sumber_berita']})" if data_global["sumber_berita"] else ""
-                with st.expander(f"📰 Lihat 5 Judul Berita Kripto Global Terbaru{sumber_label}"):
+            if data_global["judul_berita"]:
+                with st.expander(f"📰 Lihat 5 Berita Kripto Global Terbaru ({data_global['sumber_berita']})"):
                     for j in data_global["judul_berita"][:5]:
                         st.markdown(f"- {j}")
+
+        # PILAR 5
+        with st.container(border=True):
+            st.markdown(f"**5. Indikator Teknikal Lengkap (Bobot {rincian['teknikal'][1]:.0f}%)**")
+            t1, t2 = st.columns(2)
+            t1.metric("RSI (14)", f"{teknikal['rsi']:.2f}", "Naik" if teknikal["rsi_naik"] else "Turun")
+            t2.metric("MACD Histogram", f"{teknikal['macd_hist']:+.4f}")
+
+            t3, t4 = st.columns(2)
+            t3.metric("Posisi Bollinger", f"{teknikal['bb_pos']*100:.0f}%")
+            t4.metric("Lonjakan Volume", f"{teknikal['vol_spike']:.2f}x")
+            pesan_tek, warna_tek = cek_tren_dan_teknikal_lengkap(teknikal)
+            getattr(st, warna_tek)(pesan_tek)
     else:
-        st.error("Gagal mengambil data dari API OKX. Silakan muat ulang halaman.")
+        st.error("Gagal mengambil data lengkap dari API OKX. Silakan klik Refresh.")
+
