@@ -302,14 +302,14 @@ def _hitung_series_ema(data, periode):
     return ema_list
 
 def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist_s, atr_val):
-    """Simulasi uji historis pada 100 candle terakhir menggunakan aturan EMA + MACD + ATR."""
+    """Simulasi uji historis khusus SPOT (hanya posisi Beli/Long) pada 100 candle terakhir."""
     if len(closes) < 60 or atr_val <= 0:
         return {"total_trades": 0, "win_rate": 0.0, "net_pnl_pct": 0.0, "wins": 0, "losses": 0}
 
     wins = 0
     losses = 0
     net_pnl = 0.0
-    posisi = None
+    sedang_hold = False
     entry_p = 0.0
     sl_p = 0.0
     tp_p = 0.0
@@ -319,40 +319,23 @@ def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist
         h_next = highs[i + 1]
         l_next = lows[i + 1]
 
-        if posisi is not None:
-            if posisi == "LONG":
-                if l_next <= sl_p:
-                    losses += 1
-                    net_pnl += ((sl_p - entry_p) / entry_p) * 100
-                    posisi = None
-                elif h_next >= tp_p:
-                    wins += 1
-                    net_pnl += ((tp_p - entry_p) / entry_p) * 100
-                    posisi = None
-            elif posisi == "SHORT":
-                if h_next >= sl_p:
-                    losses += 1
-                    net_pnl += ((entry_p - sl_p) / entry_p) * 100
-                    posisi = None
-                elif l_next <= tp_p:
-                    wins += 1
-                    net_pnl += ((entry_p - tp_p) / entry_p) * 100
-                    posisi = None
+        if sedang_hold:
+            if l_next <= sl_p:
+                losses += 1
+                net_pnl += ((sl_p - entry_p) / entry_p) * 100
+                sedang_hold = False
+            elif h_next >= tp_p:
+                wins += 1
+                net_pnl += ((tp_p - entry_p) / entry_p) * 100
+                sedang_hold = False
             continue
 
         uptrend = c > ema20_s[i] and ema20_s[i] > ema50_s[i] and macd_hist_s[i] > 0
-        downtrend = c < ema20_s[i] and ema20_s[i] < ema50_s[i] and macd_hist_s[i] < 0
-
         if uptrend:
-            posisi = "LONG"
+            sedang_hold = True
             entry_p = c
             sl_p = entry_p - (1.5 * atr_val)
             tp_p = entry_p + (2.2 * atr_val)
-        elif downtrend:
-            posisi = "SHORT"
-            entry_p = c
-            sl_p = entry_p + (1.5 * atr_val)
-            tp_p = entry_p - (2.2 * atr_val)
 
     total = wins + losses
     win_rate = (wins / total * 100) if total > 0 else 0.0
@@ -459,6 +442,7 @@ def get_okx_teknikal(coin, period, length=14):
         "atr14": atr14,
         "backtest": hasil_backtest,
     }, None
+
 
 
 
@@ -643,24 +627,20 @@ def format_harga_koin(coin, harga, kurs_idr):
     return f"Rp. {harga_idr:,.2f}"
 
 def hitung_manajemen_risiko_atr(harga, atr, sinyal_singkat):
-    """Menghitung level Stop-Loss dan Take-Profit otomatis berdasarkan volatilitas ATR(14)."""
+    """Menghitung level Cut Loss dan Target Profit otomatis khusus Trading SPOT (selalu posisi Beli)."""
     if atr <= 0 or harga <= 0:
         return None
-    arah = "SHORT" if sinyal_singkat == "Jual" else "LONG"
-    if arah == "LONG":
-        sl = harga - (1.5 * atr)
-        tp1 = harga + (2.0 * atr)
-        tp2 = harga + (3.5 * atr)
-    else:
-        sl = harga + (1.5 * atr)
-        tp1 = harga - (2.0 * atr)
-        tp2 = harga - (3.5 * atr)
+
+    sl = harga - (1.5 * atr)
+    tp1 = harga + (2.0 * atr)
+    tp2 = harga + (3.5 * atr)
 
     risiko_pct = abs((harga - sl) / harga) * 100
     reward1_pct = abs((tp1 - harga) / harga) * 100
     reward2_pct = abs((tp2 - harga) / harga) * 100
     return {
-        "arah": arah,
+        "arah": "SPOT",
+        "sinyal_saat_ini": sinyal_singkat,
         "entry": harga,
         "sl": max(0.0, sl),
         "tp1": max(0.0, tp1),
@@ -813,7 +793,7 @@ def buat_kesimpulan_5_pilar(
         return (
             "Beli",
             f"{persen_beli:.0f}%",
-            "🟢 KESIMPULAN 5 PILAR: PELUANG BELI (LONG)",
+            "🟢 KESIMPULAN 5 PILAR: PELUANG BELI SPOT",
             f"Konsensus terbobot dari Makro, Likuiditas Derivatif, On-Chain, Sentimen, dan Teknikal pada **{period}** mengarah naik (**{persen_beli:.1f}%**).",
             persen_beli,
             persen_jual,
@@ -824,8 +804,8 @@ def buat_kesimpulan_5_pilar(
         return (
             "Jual",
             f"{persen_jual:.0f}%",
-            "🔴 KESIMPULAN 5 PILAR: PELUANG JUAL (SHORT)",
-            f"Tekanan terbobot dari 5 pilar analisis pada timeframe **{period}** mengarah turun (**{persen_jual:.1f}%**).",
+            "🔴 KESIMPULAN 5 PILAR: TEKANAN TURUN (AMANKAN CASH / TAKE PROFIT)",
+            f"Tekanan terbobot dari 5 pilar analisis pada timeframe **{period}** mengarah turun (**{persen_jual:.1f}%**). Hindari beli Spot dan amankan posisi.",
             persen_beli,
             persen_jual,
             "error",
@@ -841,6 +821,7 @@ def buat_kesimpulan_5_pilar(
         "warning",
         rincian_pilar,
     )
+
 
 
 
@@ -1152,8 +1133,8 @@ else:
 
         with st.container(border=True):
             k1, k2 = st.columns(2)
-            k1.metric("Probabilitas Beli (Long)", f"{p_beli:.1f}%")
-            k2.metric("Probabilitas Jual (Short)", f"{p_jual:.1f}%")
+            k1.metric("Probabilitas Naik (Beli Spot)", f"{p_beli:.1f}%")
+            k2.metric("Probabilitas Turun (Tekanan Jual)", f"{p_jual:.1f}%")
 
         st.caption(f"**Kontribusi Skor per Pilar pada Timeframe {period}:**")
         label_pilar = [
@@ -1171,18 +1152,21 @@ else:
             target_col = baris_p1[idx_p] if idx_p < 3 else baris_p2[idx_p - 3]
             target_col.metric(f"{judul_p} ({bobot_p:.0f}%)", f"{ikon_p} {skor_p:+.2f}")
 
-        st.subheader("🛡️ Kalkulator Manajemen Risiko Otomatis (Berbasis ATR 14)")
+        st.subheader("🛡️ Kalkulator Manajemen Risiko Otomatis — Mode SPOT (Berbasis ATR 14)")
         risk_data = hitung_manajemen_risiko_atr(harga, teknikal.get("atr14", 0.0), sinyal_utama)
         if risk_data:
             with st.container(border=True):
-                arah_label = "LONG (Beli)" if risk_data["arah"] == "LONG" else "SHORT (Jual)"
-                catatan_tahan = " *(Simulasi skenario arah dominan saat sinyal Tahan)*" if sinyal_utama == "Tahan" else ""
-                st.markdown(f"**Skenario Posisi: {arah_label}**{catatan_tahan}")
+                if sinyal_utama == "Beli":
+                    st.markdown("**Skenario Posisi: SPOT (Beli / Akumulasi)** — *Momentum mendukung entry beli.*")
+                elif sinyal_utama == "Jual":
+                    st.markdown("**Skenario Posisi: SPOT (Simulasi Batas Risiko)** — ⚠️ *Sinyal pasar sedang Turun, sebaiknya tahan cash dan tunggu konfirmasi hijau sebelum entry Spot.*")
+                else:
+                    st.markdown("**Skenario Posisi: SPOT (Simulasi Rencana Entry)** — *Sinyal masih Tahan/Netral, gunakan level ini sebagai acuan jika mulai cicil beli.*")
 
                 r1, r2 = st.columns(2)
-                r1.metric("Harga Entry", format_harga_koin(kode_aktif, risk_data["entry"], kurs_idr))
+                r1.metric("Harga Entry Spot", format_harga_koin(kode_aktif, risk_data["entry"], kurs_idr))
                 r2.metric(
-                    "Stop-Loss (1.5x ATR)",
+                    "Batas Cut Loss (1.5x ATR)",
                     format_harga_koin(kode_aktif, risk_data["sl"], kurs_idr),
                     f"-{risk_data['risiko_pct']:.2f}%",
                     delta_color="inverse",
@@ -1190,27 +1174,28 @@ else:
 
                 r3, r4 = st.columns(2)
                 r3.metric(
-                    "Take-Profit 1 (2.0x ATR)",
+                    "Target Profit 1 (2.0x ATR)",
                     format_harga_koin(kode_aktif, risk_data["tp1"], kurs_idr),
                     f"+{risk_data['reward1_pct']:.2f}%",
                 )
                 r4.metric(
-                    "Take-Profit 2 (3.5x ATR)",
+                    "Target Profit 2 (3.5x ATR)",
                     format_harga_koin(kode_aktif, risk_data["tp2"], kurs_idr),
                     f"+{risk_data['reward2_pct']:.2f}%",
                 )
-                st.caption("Level SL & TP menyesuaikan volatilitas asli pasar (Average True Range 14) agar tidak mudah terkena sapuan harga wajar.")
+                st.caption("Level Cut Loss & Target Profit khusus posisi Spot (beli di bawah, jual di atas) menyesuaikan volatilitas asli pasar (ATR 14).")
 
-        st.subheader(f"📈 Uji Historis / Backtest ({period} — 70 Candle Terakhir)")
+        st.subheader(f"📈 Uji Historis / Backtest Spot ({period} — 70 Candle Terakhir)")
         bt = teknikal.get("backtest", {})
         with st.container(border=True):
             b1, b2, b3, b4 = st.columns(4)
-            b1.metric("Total Sinyal Uji", f"{bt.get('total_trades', 0)}x")
-            b2.metric("Win Rate", f"{bt.get('win_rate', 0.0):.1f}%")
+            b1.metric("Total Sinyal Beli", f"{bt.get('total_trades', 0)}x")
+            b2.metric("Win Rate Spot", f"{bt.get('win_rate', 0.0):.1f}%")
             b3.metric("Menang / Kalah", f"{bt.get('wins', 0)}W / {bt.get('losses', 0)}L")
             net_pnl = bt.get("net_pnl_pct", 0.0)
             b4.metric("Estimasi Net PnL", f"{net_pnl:+.2f}%", delta_color="normal")
-            st.caption("Simulasi dihitung berdasarkan perpotongan struktur tren EMA 20/50 + MACD dengan target TP 2.2x ATR dan batas risiko SL 1.5x ATR.")
+            st.caption("Simulasi khusus Beli Spot berdasarkan tren naik EMA 20/50 + MACD dengan target TP 2.2x ATR dan batas Cut Loss 1.5x ATR.")
+
 
 
 
