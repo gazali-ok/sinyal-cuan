@@ -301,9 +301,24 @@ def _hitung_series_ema(data, periode):
         ema_list.append((harga * k) + (ema_list[-1] * (1 - k)))
     return ema_list
 
-def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist_s, atr_val):
-    """Simulasi uji historis khusus SPOT (hanya posisi Beli/Long) pada 100 candle terakhir."""
-    if len(closes) < 60 or atr_val <= 0:
+def _hitung_series_rsi(closes, length=14):
+    rsi_series = [50.0] * len(closes)
+    if len(closes) <= length:
+        return rsi_series
+    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
+    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
+    avg_gain = sum(gains[:length]) / length
+    avg_loss = sum(losses[:length]) / length
+    rsi_series[length] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    for i in range(length, len(gains)):
+        avg_gain = (avg_gain * (length - 1) + gains[i]) / length
+        avg_loss = (avg_loss * (length - 1) + losses[i]) / length
+        rsi_series[i + 1] = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    return rsi_series
+
+def _jalankan_backtest_historis(closes, highs, lows, volumes, ema9_s, ema21_s, macd_hist_s, rsi_s, atr_val):
+    """Simulasi uji historis SPOT responsif (EMA 9/21 Cepat + Volume Spike + RSI Sehat + Fee 0.2%)."""
+    if len(closes) < 50 or atr_val <= 0:
         return {"total_trades": 0, "win_rate": 0.0, "net_pnl_pct": 0.0, "wins": 0, "losses": 0}
 
     wins = 0
@@ -313,8 +328,9 @@ def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist
     entry_p = 0.0
     sl_p = 0.0
     tp_p = 0.0
+    fee_spot_pct = 0.20
 
-    for i in range(50, len(closes) - 1):
+    for i in range(30, len(closes) - 1):
         c = closes[i]
         h_next = highs[i + 1]
         l_next = lows[i + 1]
@@ -322,20 +338,24 @@ def _jalankan_backtest_historis(closes, highs, lows, ema20_s, ema50_s, macd_hist
         if sedang_hold:
             if l_next <= sl_p:
                 losses += 1
-                net_pnl += ((sl_p - entry_p) / entry_p) * 100
+                net_pnl += (((sl_p - entry_p) / entry_p) * 100) - fee_spot_pct
                 sedang_hold = False
             elif h_next >= tp_p:
                 wins += 1
-                net_pnl += ((tp_p - entry_p) / entry_p) * 100
+                net_pnl += (((tp_p - entry_p) / entry_p) * 100) - fee_spot_pct
                 sedang_hold = False
             continue
 
-        uptrend = c > ema20_s[i] and ema20_s[i] > ema50_s[i] and macd_hist_s[i] > 0
-        if uptrend:
+        vol_rata20 = sum(volumes[i - 20 : i]) / 20 if i >= 20 else volumes[i]
+        vol_kuat = volumes[i] >= (1.15 * vol_rata20)
+        tren_cepat = c > ema9_s[i] and ema9_s[i] > ema21_s[i]
+        momentum_akselerasi = macd_hist_s[i] > 0 and macd_hist_s[i] > macd_hist_s[i - 1] and (48.0 <= rsi_s[i] <= 68.0)
+
+        if tren_cepat and momentum_akselerasi and vol_kuat:
             sedang_hold = True
             entry_p = c
-            sl_p = entry_p - (1.5 * atr_val)
-            tp_p = entry_p + (2.2 * atr_val)
+            sl_p = entry_p - (1.4 * atr_val)
+            tp_p = entry_p + (1.8 * atr_val)
 
     total = wins + losses
     win_rate = (wins / total * 100) if total > 0 else 0.0
@@ -368,23 +388,14 @@ def get_okx_teknikal(coin, period, length=14):
     current_price = float(raw_data[0][4])
 
     # 1. RSI (14)
-    gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
-    losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
-
-    avg_gain = sum(gains[:length]) / length
-    avg_loss = sum(losses[:length]) / length
-    prev_rsi = 50.0
-
-    for i in range(length, len(gains)):
-        if i == len(gains) - 1:
-            prev_rsi = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
-        avg_gain = (avg_gain * (length - 1) + gains[i]) / length
-        avg_loss = (avg_loss * (length - 1) + losses[i]) / length
-
-    rsi = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+    rsi_series = _hitung_series_rsi(closes, length)
+    rsi = rsi_series[-1]
+    prev_rsi = rsi_series[-2] if len(rsi_series) >= 2 else 50.0
     rsi_naik = rsi > prev_rsi
 
-    # 2. EMA 20 & EMA 50
+    # 2. EMA Cepat (9 & 21) + EMA Tren (20 & 50)
+    ema9_series = _hitung_series_ema(closes, 9)
+    ema21_series = _hitung_series_ema(closes, 21)
     ema20_series = _hitung_series_ema(closes, 20)
     ema50_series = _hitung_series_ema(closes, 50)
     ema20 = ema20_series[-1]
@@ -422,9 +433,9 @@ def get_okx_teknikal(coin, period, length=14):
         tr_list.append(tr)
     atr14 = sum(tr_list[-14:]) / 14 if len(tr_list) >= 14 else (sum(tr_list) / len(tr_list))
 
-    # 7. Simulasi Backtesting Historis
+    # 7. Simulasi Backtesting Historis Cepat & Selektif
     hasil_backtest = _jalankan_backtest_historis(
-        closes, highs, lows, ema20_series, ema50_series, macd_hist_series, atr14
+        closes, highs, lows, volumes, ema9_series, ema21_series, macd_hist_series, rsi_series, atr14
     )
 
     return {
@@ -442,6 +453,8 @@ def get_okx_teknikal(coin, period, length=14):
         "atr14": atr14,
         "backtest": hasil_backtest,
     }, None
+
+
 
 
 
@@ -789,23 +802,34 @@ def buat_kesimpulan_5_pilar(
         "teknikal": (skor_teknikal, b_tek * 100),
     }
 
-    if persen_beli >= 61:
+    if persen_beli >= 65:
         return (
             "Beli",
             f"{persen_beli:.0f}%",
-            "🟢 KESIMPULAN 5 PILAR: PELUANG BELI SPOT",
-            f"Konsensus terbobot dari Makro, Likuiditas Derivatif, On-Chain, Sentimen, dan Teknikal pada **{period}** mengarah naik (**{persen_beli:.1f}%**).",
+            "🟢 KESIMPULAN 5 PILAR: PELUANG BELI SPOT KUAT (≥ 65%)",
+            f"Konsensus kuat dari Makro, Likuiditas Derivatif, On-Chain, Sentimen, dan Teknikal pada **{period}** mengarah naik (**{persen_beli:.1f}%**).",
             persen_beli,
             persen_jual,
             "success",
             rincian_pilar,
         )
-    elif persen_jual >= 61:
+    elif persen_beli >= 62:
+        return (
+            "Tahan",
+            f"{persen_beli:.0f}%",
+            "⚡ PERINGATAN DINI: SIAP ENTRY SPOT (62%–64%)",
+            f"Arus beli mulai menguat (**{persen_beli:.1f}%**). Siapkan limit order Spot di area support atau masuk bertahap (cicil) sambil menunggu konfirmasi penuh ≥ 65%.",
+            persen_beli,
+            persen_jual,
+            "info",
+            rincian_pilar,
+        )
+    elif persen_jual >= 65:
         return (
             "Jual",
             f"{persen_jual:.0f}%",
-            "🔴 KESIMPULAN 5 PILAR: TEKANAN TURUN (AMANKAN CASH / TAKE PROFIT)",
-            f"Tekanan terbobot dari 5 pilar analisis pada timeframe **{period}** mengarah turun (**{persen_jual:.1f}%**). Hindari beli Spot dan amankan posisi.",
+            "🔴 KESIMPULAN 5 PILAR: TEKANAN TURUN KUAT (FULL CASH)",
+            f"Tekanan turun terkonfirmasi pada timeframe **{period}** (**{persen_jual:.1f}%**). Hindari beli Spot dan amankan posisi dalam bentuk cash.",
             persen_beli,
             persen_jual,
             "error",
@@ -814,13 +838,14 @@ def buat_kesimpulan_5_pilar(
     return (
         "Tahan",
         f"{max(persen_beli, persen_jual):.0f}%",
-        "🟡 KESIMPULAN 5 PILAR: TAHAN / WAIT & SEE",
-        f"Skor gabungan 5 pilar pada **{period}** masih netral (di bawah ambang konfirmasi 61%). Tunggu keselarasan arus modal.",
+        "🟡 KESIMPULAN 5 PILAR: TAHAN / WAIT & SEE (< 62%)",
+        f"Skor gabungan 5 pilar pada **{period}** masih netral atau berisiko fakeout. Pertahankan cash dan tunggu momentum terkonfirmasi.",
         persen_beli,
         persen_jual,
         "warning",
         rincian_pilar,
     )
+
 
 
 
